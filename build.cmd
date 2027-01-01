@@ -4,7 +4,7 @@ rem Windows (.NET Framework 4.8); no SDK needed.
 setlocal
 cd /d "%~dp0"
 
-set VERSION=1.0.0
+set VERSION=1.0.1
 set FW=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319
 set OUT=dist\Monitor Control
 

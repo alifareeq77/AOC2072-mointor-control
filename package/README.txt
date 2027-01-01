@@ -1,4 +1,4 @@
-Monitor Control 1.0.0
+Monitor Control 1.0.1
 =====================
 
 Brightness, contrast and input control for external monitors, from the

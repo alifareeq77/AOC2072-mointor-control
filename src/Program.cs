@@ -12,7 +12,7 @@ namespace MonitorControl
 {
     public static class Program
     {
-        public const string Version = "1.0.0";
+        public const string Version = "1.0.1";
 
         // Set by the PowerShell launcher ("Monitor Control.ps1"), which compiles and runs this
         // code in memory on PCs where Smart App Control blocks the unsigned .exe.
@@ -162,14 +162,19 @@ namespace MonitorControl
 
             menu.Opening += (s, e) =>
             {
-                foreach (var item in inputItems) item.Checked = (int)item.Tag == panel.CurrentInput;
+                CheckInput();
+                // The panel only polls while it is open, so ask now; InputChanged updates the check mark.
+                panel.PollInput();
                 loginItem.Checked = LoginItem.IsEnabled();
             };
+            panel.InputChanged += (s, e) => CheckInput();
 
             icon = new WF.NotifyIcon { Icon = LoadIcon(), Text = "Monitor Control", ContextMenuStrip = menu, Visible = true };
             icon.MouseClick += (s, e) => { if (e.Button == WF.MouseButtons.Left) panel.TogglePanel(); };
 
             SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
+            SystemEvents.PowerModeChanged += OnPowerChanged;
 
             if (showNow) panel.ShowPanel();
         }
@@ -191,9 +196,26 @@ namespace MonitorControl
             panel.Dispatcher.BeginInvoke(new Action(panel.ApplyTheme));
         }
 
+        void CheckInput()
+        {
+            foreach (var item in inputItems) item.Checked = (int)item.Tag == panel.CurrentInput;
+        }
+
+        void OnDisplayChanged(object sender, EventArgs e)
+        {
+            panel.Dispatcher.BeginInvoke(new Action(panel.ScheduleReload));
+        }
+
+        void OnPowerChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume) panel.Dispatcher.BeginInvoke(new Action(panel.ScheduleReload));
+        }
+
         void Quit()
         {
             SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
+            SystemEvents.PowerModeChanged -= OnPowerChanged;
             icon.Visible = false;
             icon.Dispose();
             panel.Shutdown();

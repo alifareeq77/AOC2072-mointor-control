@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using System.Windows;
@@ -37,6 +38,10 @@ namespace MonitorControl
             new Preset("Max", 100),
         };
 
+        // How long a switch may take before the monitor's own answer is believed over the request.
+        const int SwitchSettleMs = 700, SwitchRetryMs = 400, SwitchTimeoutMs = 6000;
+        const int ReloadIntervalMs = 10000;
+
         static readonly IEasingFunction EaseOut = new CubicEase { EasingMode = EasingMode.EaseOut };
 
         readonly FrameworkElement root;
@@ -50,13 +55,22 @@ namespace MonitorControl
         readonly PillSlider brightness, contrast;
         readonly List<Button> presetButtons = new List<Button>();
         readonly List<Button> inputButtons = new List<Button>();
-        readonly DispatcherTimer pollTimer;
+        readonly DispatcherTimer pollTimer, reloadTimer;
 
         List<DdcMonitor> monitors = new List<DdcMonitor>();
-        DdcMonitor current;
+        // "picked" is the user's own choice from the menu, which is never changed automatically.
+        DdcMonitor current, picked;
+        bool brightnessKnown, contrastKnown;
         int currentInput = -1;
         int confirmTarget = -1;
         bool polling;
+        bool reloading, reloadAgain;
+        DateTime lastReload = DateTime.MinValue;
+        int failedPolls;
+        // Changes with every switch, so replies to reads that began before it are ignored.
+        volatile int inputEpoch;
+        bool switching;
+        int switchedFrom = -1;
         bool syncingLogin;
         bool anchoredBottom = true;
         bool shuttingDown;
@@ -66,16 +80,20 @@ namespace MonitorControl
         readonly object writeLock = new object();
         int? wantBrightness, wantContrast;
         bool writerBusy;
+        int writeEpoch;
 
         public event EventHandler QuitRequested;
+        public event EventHandler InputChanged;
 
         public int CurrentInput { get { return currentInput; } }
+
+        bool CanControl { get { return current != null && !current.BuiltIn; } }
 
         public PanelWindow()
         {
             Title = "Monitor Control";
             Width = 400;
-            SizeToContent = SizeToContent.Height;
+
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -150,11 +168,14 @@ namespace MonitorControl
             // Picks up input changes made elsewhere, e.g. with the monitor's own buttons.
             pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             pollTimer.Tick += (s, e) => PollInput();
-            pollTimer.Start();
+
+            // Windows reports one display change as several events; wait for them to end.
+            reloadTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            reloadTimer.Tick += (s, e) => { reloadTimer.Stop(); ReloadMonitors(); };
 
             ApplyTheme();
             SetStatus(null, false);
-            LoadMonitors();
+            ReloadMonitors();
         }
 
         T Find<T>(string name) where T : class
@@ -173,6 +194,7 @@ namespace MonitorControl
             }
             BeginAnimation(OpacityProperty, null);
             Opacity = 0;
+            FitHeight();
             Show();
             UpdateLayout();
             Reposition();
@@ -181,12 +203,15 @@ namespace MonitorControl
             BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
             rootShift.BeginAnimation(TranslateTransform.YProperty,
                 new DoubleAnimation(anchoredBottom ? 10 : -10, 0, TimeSpan.FromMilliseconds(220)) { EasingFunction = EaseOut });
-            RefreshValues();
+            pollTimer.Start();
+            if (CanControl) RefreshValues();
+            else if (!reloading) ReloadMonitors();
         }
 
         public void HidePanel()
         {
             if (!IsVisible) return;
+            pollTimer.Stop();
             HideConfirm();
             Hide();
             hiddenAt = DateTime.Now;
@@ -199,11 +224,23 @@ namespace MonitorControl
             else if ((DateTime.Now - hiddenAt).TotalMilliseconds > 300) ShowPanel();
         }
 
+        // Makes the window tall enough for the confirmation from the start. Resizing and moving it
+        // when the confirmation opens makes the whole panel jump; the spare space is transparent.
+        void FitHeight()
+        {
+            confirmText.Text = ConfirmMessage("DisplayPort");
+            confirmPanel.Visibility = Visibility.Visible;
+            root.Measure(new Size(Width, double.PositiveInfinity));
+            Height = Math.Ceiling(root.DesiredSize.Height);
+            confirmPanel.Visibility = Visibility.Collapsed;
+        }
+
         // Next to the tray: bottom-right, or top-right when the taskbar is at the top.
         void Reposition()
         {
             var wa = SystemParameters.WorkArea;
             anchoredBottom = wa.Top <= 0;
+            root.VerticalAlignment = anchoredBottom ? VerticalAlignment.Bottom : VerticalAlignment.Top;
             Left = wa.Right - ActualWidth + 6;
             Top = anchoredBottom ? wa.Bottom - ActualHeight + 6 : wa.Top - 6;
         }
@@ -223,6 +260,7 @@ namespace MonitorControl
         {
             shuttingDown = true;
             pollTimer.Stop();
+            reloadTimer.Stop();
             foreach (var m in monitors) m.Release();
             Close();
         }
@@ -239,15 +277,90 @@ namespace MonitorControl
 
         // ---- Monitors ----
 
-        void LoadMonitors()
+        // Called when displays change or the PC wakes up.
+        public void ScheduleReload()
         {
-            monitors = DdcMonitor.Enumerate();
-            current = monitors.Count > 0 ? monitors[0] : null;
+            if (shuttingDown) return;
+            reloadTimer.Stop();
+            reloadTimer.Start();
+        }
+
+        void ReloadAfterFailure()
+        {
+            if ((DateTime.UtcNow - lastReload).TotalMilliseconds > ReloadIntervalMs) ReloadMonitors();
+        }
+
+        void ReloadMonitors()
+        {
+            if (reloading)
+            {
+                reloadAgain = true;
+                return;
+            }
+            reloading = true;
+            lastReload = DateTime.UtcNow;
+            var known = monitors;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                List<DdcMonitor> found = null;
+                try { found = DdcMonitor.Refresh(known); }
+                catch (Exception ex) { Program.Log(ex); }
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    reloading = false;
+                    if (shuttingDown) return;
+                    if (found != null) SetMonitors(found);
+                    if (!reloadAgain) return;
+                    reloadAgain = false;
+                    ReloadMonitors();
+                }));
+            });
+        }
+
+        void SetMonitors(List<DdcMonitor> found)
+        {
+            monitors = found;
+            failedPolls = 0;
             monitorChevron.Visibility = monitors.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             monitorButton.IsHitTestVisible = monitors.Count > 1;
-            monitorName.Text = current != null ? current.Name : "No monitor found";
-            brightness.IsEnabled = contrast.IsEnabled = current != null;
-            if (current == null) SetStatus("No monitor with DDC/CI was found.", true);
+
+            // On a laptop the built-in screen usually comes first; prefer one that can be controlled.
+            DdcMonitor best = null;
+            foreach (var m in monitors) if (best == null || m.Score > best.Score) best = m;
+            if (!monitors.Contains(picked)) picked = null;
+            bool keep = current != null && monitors.Contains(current) &&
+                (current == picked || switching || current.Score >= best.Score);
+            SetCurrent(keep ? current : best);
+        }
+
+        void SetCurrent(DdcMonitor m)
+        {
+            if (m != current)
+            {
+                current = m;
+                brightnessKnown = contrastKnown = false;
+                ForgetInput();
+            }
+            monitorName.Text = m != null ? m.Name : "No monitor found";
+            brightness.IsEnabled = contrast.IsEnabled = segGrid.IsEnabled = CanControl;
+            brightness.Opacity = contrast.Opacity = segGrid.Opacity = CanControl ? 1 : 0.4;
+            foreach (var b in presetButtons)
+            {
+                b.IsEnabled = CanControl;
+                b.Opacity = CanControl ? 1 : 0.4;
+            }
+            UpdateLabels();
+            if (m == null) SetStatus("No monitor with DDC/CI was found.", true);
+            else if (m.BuiltIn) SetStatus("Connect a monitor: built-in screens won't work.", true);
+            else RefreshValues();
+        }
+
+        void ForgetInput()
+        {
+            inputEpoch++;
+            switching = false;
+            HideConfirm();
+            SetCurrentInput(-1, false);
         }
 
         void ShowMonitorMenu()
@@ -265,11 +378,8 @@ namespace MonitorControl
 
         void SelectMonitor(DdcMonitor m)
         {
-            current = m;
-            monitorName.Text = m.Name;
-            currentInput = -1;
-            PositionIndicator(false);
-            RefreshValues();
+            picked = m;
+            SetCurrent(m);
         }
 
         // Reads everything off the UI thread; DDC/CI replies take tens of milliseconds each.
@@ -277,6 +387,7 @@ namespace MonitorControl
         {
             var m = current;
             if (m == null) return;
+            int inputAtStart = inputEpoch, writesAtStart = writeEpoch;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 int b, bMax, c, cMax, input, iMax;
@@ -286,31 +397,38 @@ namespace MonitorControl
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (m != current) return;
-                    bool idle = !writerBusy;
+                    bool idle = !writerBusy && writesAtStart == writeEpoch;
                     if (okB && idle && !brightness.IsDragging)
                     {
                         brightness.Maximum = bMax > 0 ? bMax : 100;
                         brightness.SetLevel(b, true);
+                        brightnessKnown = true;
                     }
                     if (okC && idle && !contrast.IsDragging)
                     {
                         contrast.Maximum = cMax > 0 ? cMax : 100;
                         contrast.SetLevel(c, true);
+                        contrastKnown = true;
                     }
                     // Some monitors put extra data in the high byte; the input code is the low byte.
-                    if (okI) SetCurrentInput(input & 0xFF, true);
+                    if (okI && !switching && inputAtStart == inputEpoch) SetCurrentInput(input & 0xFF, true);
                     UpdateLabels();
                     if (okB || okC) SetStatus(null, false);
-                    else SetStatus("Can't reach the monitor. Turn on DDC/CI in its menu.", true);
+                    else
+                    {
+                        SetStatus("No reply. Turn on DDC/CI in the monitor's menu.", true);
+                        ReloadAfterFailure();
+                    }
                 }));
             });
         }
 
-        void PollInput()
+        public void PollInput()
         {
             var m = current;
-            if (m == null || polling) return;
+            if (!CanControl || polling || switching || writerBusy) return;
             polling = true;
+            int inputAtStart = inputEpoch;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 int input, max;
@@ -318,8 +436,15 @@ namespace MonitorControl
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     polling = false;
-                    // Reads often fail while another input is showing; keep the last known value.
-                    if (ok && m == current) SetCurrentInput(input & 0xFF, true);
+                    if (m != current || switching || inputAtStart != inputEpoch) return;
+                    if (ok)
+                    {
+                        failedPolls = 0;
+                        SetCurrentInput(input & 0xFF, true);
+                    }
+                    // Reads often fail while another input is showing; keep the last known value,
+                    // but get a new handle in case the old one died.
+                    else if (++failedPolls >= 2) ReloadAfterFailure();
                 }));
             });
         }
@@ -328,6 +453,7 @@ namespace MonitorControl
 
         public void ApplyPreset(int percent)
         {
+            if (!CanControl) return;
             int v = (int)Math.Round(percent * brightness.Maximum / 100.0);
             brightness.SetLevel(v, true);
             QueueWrite(DdcMonitor.Brightness, v);
@@ -338,6 +464,9 @@ namespace MonitorControl
         {
             var m = current;
             if (m == null) return;
+            writeEpoch++;
+            if (code == DdcMonitor.Brightness) brightnessKnown = true;
+            else contrastKnown = true;
             lock (writeLock)
             {
                 if (code == DdcMonitor.Brightness) wantBrightness = value;
@@ -371,10 +500,10 @@ namespace MonitorControl
 
         void UpdateLabels()
         {
-            brightnessText.Text = Percent(brightness) + "%";
-            contrastText.Text = Percent(contrast) + "%";
+            brightnessText.Text = brightnessKnown ? Percent(brightness) + "%" : "";
+            contrastText.Text = contrastKnown ? Percent(contrast) + "%" : "";
             for (int i = 0; i < Presets.Length; i++)
-                presetButtons[i].Tag = Percent(brightness) == Presets[i].Percent ? "selected" : null;
+                presetButtons[i].Tag = brightnessKnown && Percent(brightness) == Presets[i].Percent ? "selected" : null;
         }
 
         static int Percent(PillSlider s)
@@ -386,18 +515,18 @@ namespace MonitorControl
 
         public void RequestInput(int code)
         {
-            if (current == null || code == currentInput) return;
-            if (currentInput < 0)
-            {
-                DoSwitch(code);
-                return;
-            }
+            if (!CanControl || code == currentInput) return;
             // Leaving the input this PC is on blanks the screen for this PC, so ask first.
             ShowPanel();
             confirmTarget = code;
-            confirmText.Text = "Switch to " + DdcMonitor.InputName(code) + "? This PC is connected through " +
-                DdcMonitor.InputName(currentInput) + ", so its picture will go dark until the monitor is switched back.";
+            confirmText.Text = ConfirmMessage(DdcMonitor.InputName(code));
             confirmPanel.Visibility = Visibility.Visible;
+        }
+
+        static string ConfirmMessage(string input)
+        {
+            return "Switch to " + input + "? Unless this PC is connected there, its picture will go dark " +
+                "until the monitor is switched back.";
         }
 
         void HideConfirm()
@@ -410,23 +539,54 @@ namespace MonitorControl
         {
             var m = current;
             if (m == null || code < 0) return;
+            if (!switching) switchedFrom = currentInput;
+            switching = true;
+            int epoch = ++inputEpoch;
+            SetStatus(null, false);
+            SetCurrentInput(code, true);
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                bool ok = m.Set(DdcMonitor.Input, code);
+                bool sent = m.Set(DdcMonitor.Input, code);
+                int actual = -1;
+                // The monitor keeps reporting the old input, or nothing at all, while it changes over.
+                var clock = Stopwatch.StartNew();
+                if (sent) Thread.Sleep(SwitchSettleMs);
+                while (sent && epoch == inputEpoch)
+                {
+                    int input, max;
+                    actual = m.TryGet(DdcMonitor.Input, out input, out max) ? input & 0xFF : -1;
+                    if (actual == code || clock.ElapsedMilliseconds > SwitchTimeoutMs) break;
+                    Thread.Sleep(SwitchRetryMs);
+                }
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (ok) SetCurrentInput(code, true);
-                    else SetStatus("The monitor didn't accept the input change.", true);
+                    // A newer switch or another monitor took over.
+                    if (epoch != inputEpoch) return;
+                    inputEpoch++;
+                    switching = false;
+                    if (!sent)
+                    {
+                        SetCurrentInput(switchedFrom, true);
+                        SetStatus("The monitor didn't accept the input change.", true);
+                    }
+                    else if (actual >= 0 && actual != code)
+                    {
+                        SetCurrentInput(actual, true);
+                        SetStatus("No switch: check the device on " + DdcMonitor.InputName(code) + ".", true);
+                    }
+                    // No answer at all usually means it switched and stopped listening to this PC.
+                    else SetCurrentInput(code, true);
                 }));
             });
         }
 
         void SetCurrentInput(int code, bool animate)
         {
+            inputText.Text = switching ? "Switching..." : code < 0 ? "" : DdcMonitor.InputName(code);
             if (code == currentInput) return;
             currentInput = code;
-            inputText.Text = DdcMonitor.InputName(code);
             PositionIndicator(animate);
+            if (InputChanged != null) InputChanged(this, EventArgs.Empty);
         }
 
         void PositionIndicator(bool animate)
